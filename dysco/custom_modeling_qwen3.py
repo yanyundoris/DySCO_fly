@@ -129,6 +129,9 @@ def eager_attention_forward(
         attn_weights = attn_weights + causal_mask
 
     # Apply intervention vector for rescaling attention
+    # 新手解释：DySCO 的“魔法”就在这两行。
+    # 这里加的是 attention logits（softmax 之前），不是概率。
+    # 例如某 token 加上 log(2)，softmax 后它的相对权重约翻倍。
     if attention_logits_intervention_vector is not None:
         attn_weights = attn_weights + attention_logits_intervention_vector
 
@@ -231,6 +234,8 @@ class RescaleQwen3Attention(nn.Module):
         attn_output = self.o_proj(attn_output)
 
         # Rollback cache update if requested (for speculative decoding/rescaling)
+        # 新手解释：speculative pass 只是“探测注意力”，不应该污染真实生成的 KV cache。
+        # 所以这里把刚刚 append 的最后一个 token 的 K/V 回滚掉。
         if skip_update_past_key_value and past_key_values is not None:
             # Remove the last token from the cache (undo the update)
             past_key_values.layers[self.layer_idx].keys = past_key_values.layers[self.layer_idx].keys[:, :, :-1]

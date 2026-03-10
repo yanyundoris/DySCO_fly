@@ -123,6 +123,11 @@ def _nucleus_mask(attn: torch.Tensor, p: float):
 def _build_intervention_vector(selected_mask, reference_tensor, strength, non_template_mask, dtype=None):
     """Build attention logits intervention vector from selected mask and strength.
 
+    新手解释：
+    - 这个函数的输出 `vec` 会直接加到 attention logits 上（不是加到概率上）。
+    - 当 strength=2.0 时，被选中 token 的 logit 会加 log(2.0)，softmax 后相当于“权重乘2”。
+    - 当 strength>=99 时，代码走 hard-mask 分支：非选中 token 直接 -inf（几乎屏蔽）。
+
     Args:
         selected_mask: bool tensor marking important tokens
         reference_tensor: tensor whose shape/device to match for the output
@@ -192,7 +197,12 @@ def _select_important_tokens(importance, generation_logging, selection_method, t
 
 
 def _apply_importance_decay(cur_importance, past_importance, decay_factor):
-    """Blend current attention importance with past via decay, then normalize."""
+    """Blend current attention importance with past via decay, then normalize.
+
+    新手解释：
+    - 这是 DySCO 的“时间平滑”步骤，作用类似论文里的 momentum。
+    - 直觉：不要只信当前一步 attention，要保留一部分历史相关性，减少抖动。
+    """
     cur_importance[:, :-1] += past_importance * decay_factor
     cur_importance = cur_importance / torch.sum(cur_importance, dim=1)
     return cur_importance
@@ -766,6 +776,10 @@ class CustomGenerationMixin(GenerationMixin):
             template_sequence_mask = obtain_template_sequence_mask(input_ids, rescale_config.template_sequences)
 
         # segment the inputs
+        # 新手解释：这里把“输入末尾一段 token”先切出来，作为 teacher forcing 的回放区。
+        # 目的：
+        # - context_warmup 阶段：先观察注意力，不急着干预生成；
+        # - intervention_warmup 阶段：跳过聊天模板等 token，避免对格式 token 误增强。
         tf_ending_len = input_ids.shape[-1]
         total_truncate_length = intervention_warmup_steps + context_warmup_steps
         look_back_inputs = input_ids[:, -total_truncate_length:]
@@ -836,6 +850,12 @@ class CustomGenerationMixin(GenerationMixin):
                     per_token_importance["context_scores"] = past_token_importance.cpu()
                     importance_details.append(per_token_importance)
             else:
+                # ========================= DySCO 核心阶段（论文 Algorithm 1） =========================
+                # 进入这里说明：已经过了 prefill 和 warmup，开始“每一步动态重标定注意力”。
+                # dynamic_rescale=True 时，每一步都会重新：
+                #   1) Aggregation: 用 selected retrieval heads 计算 token 重要性
+                #   2) Selection: 选择 top-k / top-p token
+                #   3) Rescaling: 构造 intervention vector，并在 real pass 中加到 attention logits
                 if dynamic_rescale:
                     # SPECULATIVE PASS; skip updating the past key value
                     outputs = model_forward(
